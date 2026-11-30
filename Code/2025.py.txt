@@ -1,0 +1,149 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
+import matplotlib.dates as mdates
+import matplotlib.ticker as ticker
+from scipy.interpolate import PchipInterpolator
+
+# -----------------------------
+# 1. อ่านไฟล์และเตรียมข้อมูล (ปี 2025)
+# -----------------------------
+file = "2025.dat" 
+
+df = pd.read_csv(
+    file,
+    sep=r"\t+",
+    skiprows=2,
+    header=None,
+    engine="python"
+)
+
+df.columns = [
+    "datetime", "out_temp", "out_hum", "out_pm1", "out_pm25", "out_pm10",
+    "in_temp", "in_hum", "in_pm1", "in_pm25", "in_pm10"
+]
+
+df["datetime"] = pd.to_datetime(df["datetime"], format="%Y%m%d%H%M")
+# กรองข้อมูลให้แน่ใจว่าเป็นปี 2025
+df = df[df['datetime'].dt.year == 2025]
+target_pm = 'out_pm25'
+
+# แบ่งข้อมูลเป็น "ครึ่งเดือน"
+df['month'] = df['datetime'].dt.month
+df['half'] = np.where(df['datetime'].dt.day <= 15, 1, 2)
+df['time_idx'] = (df['month'] - 1) * 2 + (df['half'] - 1)
+df['hour'] = df['datetime'].dt.hour
+
+# -----------------------------
+# 2. คำนวณค่าเฉลี่ย
+# -----------------------------
+pivot_df = df.pivot_table(values=target_pm, index='hour', columns='time_idx', aggfunc='mean')
+pivot_df = pivot_df.reindex(index=np.arange(24), columns=np.arange(24))
+
+bimonthly_avg = df.groupby('time_idx')[target_pm].mean().reindex(np.arange(24))
+hourly_avg = df.groupby('hour')[target_pm].mean().reindex(np.arange(24))
+
+# สร้างขอบเขตของช่อง (Edges) สำหรับปี 2025
+year = 2025
+x_edges = []
+for m in range(1, 13):
+    x_edges.append(pd.Timestamp(year, m, 1))   
+    x_edges.append(pd.Timestamp(year, m, 16))  
+x_edges.append(pd.Timestamp(year + 1, 1, 1))   
+
+x_centers = [x_edges[i] + (x_edges[i+1] - x_edges[i]) / 2 for i in range(24)]
+widths = [(x_edges[i+1] - x_edges[i]).days for i in range(24)]
+y_edges = np.arange(25)
+
+# -----------------------------
+# 3. สร้าง Layout และพล็อต
+# -----------------------------
+fig = plt.figure(figsize=(10, 9))
+gs = GridSpec(2, 2, width_ratios=[1.2, 3.5], height_ratios=[1.2, 3.5], wspace=0.08, hspace=0.08)
+
+ax_main = fig.add_subplot(gs[1, 1])
+ax_top  = fig.add_subplot(gs[0, 1], sharex=ax_main)
+ax_left = fig.add_subplot(gs[1, 0], sharey=ax_main)
+
+# ==========================================
+# แผงที่ 1: Main Heatmap
+# ==========================================
+cmap = plt.get_cmap('jet').copy() 
+cmap.set_bad('white')
+
+mesh = ax_main.pcolormesh(x_edges, y_edges, pivot_df.values, cmap=cmap, edgecolors='none')
+
+ax_main.set_xlim([pd.Timestamp(year, 1, 1), pd.Timestamp(year + 1, 1, 1)])
+ax_main.set_ylim(0, 24)
+ax_main.set_yticks(np.arange(0, 25, 2)) 
+
+ax_main.xaxis.set_major_locator(mdates.MonthLocator()) 
+ax_main.xaxis.set_major_formatter(plt.NullFormatter()) 
+ax_main.xaxis.set_minor_locator(mdates.MonthLocator(bymonthday=15)) 
+def single_letter_month(x, pos):
+    return ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'][mdates.num2date(x).month - 1]
+ax_main.xaxis.set_minor_formatter(ticker.FuncFormatter(single_letter_month))
+ax_main.tick_params(axis='x', which='minor', length=0, labelsize=12) 
+ax_main.tick_params(axis='x', which='major', direction='in', length=6)
+ax_main.set_xlabel("Month", fontsize=12, fontweight='bold', labelpad=10)
+
+ax_main.grid(axis='x', which='major', color='gray', linestyle='-', linewidth=0.7, zorder=5) 
+ax_main.grid(axis='y', which='major', color='gray', linestyle='--', alpha=0.5)
+
+# ==========================================
+# แผงที่ 2: Bi-monthly Average
+# ==========================================
+ax_top.bar(x_centers, bimonthly_avg, width=widths, color='lightgray', edgecolor='white', zorder=2)
+ax_top.plot(x_centers, bimonthly_avg, 'ko', markersize=3, zorder=4)
+
+valid_w = bimonthly_avg.dropna()
+if len(valid_w) > 2:
+    smooth_w = valid_w.rolling(window=2, center=True, min_periods=1).mean()
+    x_centers_num = mdates.date2num(x_centers)
+    valid_x = np.array(x_centers_num)[valid_w.index]
+    valid_y = smooth_w.values
+    x_smooth = np.linspace(valid_x.min(), valid_x.max(), 100)
+    interp_m = PchipInterpolator(valid_x, valid_y)
+    ax_top.plot(mdates.num2date(x_smooth), interp_m(x_smooth), 'g-', linewidth=2.5, zorder=5)
+
+ax_top.tick_params(labelbottom=False)
+ax_top.grid(axis='x', which='major', color='gray', linestyle='-', linewidth=0.7)
+ax_top.grid(axis='y', color='gray', linestyle='--', alpha=0.5)
+ax_top.set_ylabel(f"{target_pm.upper()}\n($\mu$g/m$^3$)", fontsize=11, fontweight='bold')
+ax_top.set_title("Annual Cycle (2025)", pad=15, fontsize=12, fontweight='bold')
+
+# ==========================================
+# แผงที่ 3: Hourly Average
+# ==========================================
+y_centers = np.arange(0.5, 24.5)
+ax_left.barh(y_centers, hourly_avg, height=1, color='lightgray', edgecolor='white', zorder=2)
+ax_left.plot(hourly_avg, y_centers, 'ko', markersize=4, zorder=4)
+
+valid_h = hourly_avg.dropna()
+if len(valid_h) > 1:
+    y_smooth = np.linspace(0.5, 23.5, 100)
+    interp_h = PchipInterpolator(valid_h.index + 0.5, valid_h.values)
+    ax_left.plot(interp_h(y_smooth), y_smooth, 'g-', linewidth=2.5, zorder=5)
+
+ax_left.invert_xaxis() 
+ax_left.tick_params(labelright=False)
+ax_left.grid(axis='x', color='gray', linestyle='--', alpha=0.5)
+ax_left.grid(axis='y', which='major', color='gray', linestyle='--', alpha=0.5)
+ax_left.set_xlabel(f"{target_pm.upper()} Conc.\n($\mu$g/m$^3$)", fontsize=11, fontweight='bold')
+ax_left.set_ylabel("Time of Day (hour)", fontsize=12, fontweight='bold')
+
+# ==========================================
+# ตกแต่ง
+# ==========================================
+bbox_props = dict(boxstyle="square,pad=0.3", fc="black", ec="none")
+ax_main.text(0.03, 0.96, '1', transform=ax_main.transAxes, color='white', fontweight='bold', fontsize=16, ha='left', va='top', bbox=bbox_props, zorder=10)
+ax_top.text(0.03, 0.90, '2', transform=ax_top.transAxes, color='white', fontweight='bold', fontsize=16, ha='left', va='top', bbox=bbox_props, zorder=10)
+ax_left.text(0.05, 0.04, '3', transform=ax_left.transAxes, color='white', fontweight='bold', fontsize=16, ha='left', va='bottom', bbox=bbox_props, zorder=10)
+
+for ax in [ax_main, ax_top, ax_left]:
+    for spine in ax.spines.values():
+        spine.set_edgecolor('black')
+        spine.set_linewidth(1.2)
+
+plt.show()
